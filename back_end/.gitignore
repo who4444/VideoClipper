@@ -1,6 +1,7 @@
-venv
-tests
-__pycache__
+venv/
+__pycache__/
+*.py[cod]
 .env
 POSTGRES_SETUP.md
-../qdrant_storage
+tmp/
+bm25_data/

@@ -42,3 +42,6 @@ evaluation/results/
 
 # BM25 index (rebuilt on startup/ingestion)
 bm25_data/
+
+# Local fixtures
+test_docs/
