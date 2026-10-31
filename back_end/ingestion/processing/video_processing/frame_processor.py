@@ -6,6 +6,8 @@ import os
 from tqdm import tqdm
 import logging
 
+from config.config import Config
+
 logger = logging.getLogger(__name__)
 
 
@@ -28,13 +30,20 @@ class FrameExtractor:
         output_dir.mkdir(parents=True, exist_ok=True)
         logger.info(f"Extracting frames from {video_path} to {output_dir}")
 
-        cmd = ['ffmpeg', '-i', str(video_path),
-               '-vf', 'fps=1',
-               str(output_dir / f'{video_id}_frame_%05d.jpg')
+        cmd = [
+            'ffmpeg', '-i', str(video_path),
+            '-vf', f'fps={Config.VIDEO_KEYFRAME_FPS}',
+            str(output_dir / f'{video_id}_frame_%05d.jpg'),
         ]
 
         try:
-            result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+            result = subprocess.run(
+                cmd,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=Config.PROCESSING_TIMEOUT_SECONDS,
+            )
             logger.info(f"FFmpeg output: {result.stdout}")
             
             # Check if frames were actually created
@@ -110,14 +119,14 @@ class FrameExtractor:
                 
         return kept
     
-    def process_video(self, video_path, dedup_thr, dedup_window):
+    def process_video(self, video_path, dedup_thr, dedup_window, output_name=None):
 
         video_path = Path(video_path)
         if not video_path.exists():
             raise FileNotFoundError(f"Video file not found: {video_path}")
 
-        video_name  = video_path.stem
-        output_dir  = self.output_dir / video_name
+        video_name = output_name or video_path.stem
+        output_dir = self.output_dir / video_name
 
         # Extract frames
         self.extract_frames(video_path, output_dir)

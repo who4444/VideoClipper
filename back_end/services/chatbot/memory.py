@@ -3,17 +3,16 @@ import os
 # Add the back_end directory to sys.path for absolute imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import json
 import logging
 from collections import deque
 from datetime import datetime, timedelta
-from typing import List, Dict, Optional, Any, Tuple
-from dataclasses import dataclass, asdict
-from pathlib import Path
+from typing import List, Dict, Optional, Any
+from dataclasses import dataclass
+from uuid import uuid4
 
-from database.qdrant import QdrantDB
 from database.postgres import PostgresDB
 from ingestion.embeddings.text_encoder import encode_texts
+from config.config import Config
 
 logger = logging.getLogger(__name__)
 
@@ -27,20 +26,6 @@ class Message:
     message_id: str
     session_id: str
     metadata: Dict[str, Any] = None
-
-    def to_dict(self) -> Dict:
-        """Convert to dictionary for storage."""
-        data = asdict(self)
-        data['timestamp'] = self.timestamp.isoformat()
-        return data
-
-    @classmethod
-    def from_dict(cls, data: Dict) -> 'Message':
-        """Create from dictionary."""
-        data['timestamp'] = datetime.fromisoformat(data['timestamp'])
-        if 'metadata' not in data:
-            data['metadata'] = {}
-        return cls(**data)
 
 
 @dataclass
@@ -68,45 +53,33 @@ class ConversationMemory:
 
     Features:
     - Short-term memory (recent messages in RAM)
-    - Long-term memory (persistent storage in Qdrant)
+    - Long-term memory (persistent storage in PostgreSQL)
     - Session management
-    - Context-aware retrieval
     - Automatic cleanup of old conversations
     """
 
     def __init__(self,
-                 qdrant_url: str = "http://localhost:6333",
                  short_term_limit: int = 50,
-                 max_session_age_days: int = 30,
-                 embedding_dim: int = 1024):
+                 max_session_age_days: int = 30):
         """
         Initialize conversation memory.
 
         Args:
-            qdrant_url: Qdrant server URL (kept for compatibility)
             short_term_limit: Max messages to keep in short-term memory
             max_session_age_days: Days before old sessions are cleaned up
-            embedding_dim: Dimension of text embeddings
         """
-        self.qdrant_url = qdrant_url
         self.short_term_limit = short_term_limit
         self.max_session_age_days = max_session_age_days
-        self.embedding_dim = embedding_dim
+        self.store_embeddings = Config.STORE_MEMORY_EMBEDDINGS
 
         # Initialize PostgreSQL database for memory storage
         self.db = PostgresDB()
-
-        # Keep single Qdrant instance that handles all collections
-        self.qdrant_db = QdrantDB(url=qdrant_url)
 
         # Short-term memory (in-memory)
         self.short_term_memory: Dict[str, deque] = {}  # session_id -> deque of Messages
 
         # Active contexts
         self.active_contexts: Dict[str, ConversationContext] = {}
-
-        # Message ID counter
-        self.message_counter = 0
 
         logger.info("Conversation memory initialized with PostgreSQL storage")
 
@@ -133,9 +106,6 @@ class ConversationMemory:
         self.short_term_memory[session_id] = deque(maxlen=self.short_term_limit)
         self.active_contexts[session_id] = context
 
-        # Store context in Qdrant
-        self._store_context(context)
-
         logger.info(f"Started conversation session: {session_id}")
         return context
 
@@ -157,12 +127,11 @@ class ConversationMemory:
             raise ValueError(f"Session {session_id} not found. Call start_session() first.")
 
         # Create message
-        self.message_counter += 1
         message = Message(
             role=role,
             content=content,
             timestamp=datetime.now(),
-            message_id=f"msg_{self.message_counter}",
+            message_id=f"msg_{uuid4().hex}",
             session_id=session_id,
             metadata=metadata or {}
         )
@@ -177,10 +146,10 @@ class ConversationMemory:
         context = self.active_contexts[session_id]
         context.last_activity = datetime.now()
 
-        # Store in long-term memory (Qdrant)
+        # Store in long-term memory (PostgreSQL)
         self._store_message(message)
 
-        # Update context in Qdrant
+        # Update context in PostgreSQL
         self._store_context(context)
 
         logger.debug(f"Added {role} message to session {session_id}")
@@ -198,7 +167,23 @@ class ConversationMemory:
             List of recent messages
         """
         if session_id not in self.short_term_memory:
-            return []
+            stored = self.db.get_messages_by_session(
+                session_id, limit=self.short_term_limit
+            )
+            history = deque(maxlen=self.short_term_limit)
+            for row in reversed(stored):
+                timestamp = row.get("timestamp")
+                if isinstance(timestamp, str):
+                    timestamp = datetime.fromisoformat(timestamp)
+                history.append(Message(
+                    role=row["role"],
+                    content=row["content"],
+                    timestamp=timestamp,
+                    message_id=row["message_id"],
+                    session_id=row["session_id"],
+                    metadata=row.get("metadata") or {},
+                ))
+            self.short_term_memory[session_id] = history
 
         messages = list(self.short_term_memory[session_id])
         return messages[-limit:]  # Return most recent
@@ -218,10 +203,7 @@ class ConversationMemory:
         messages_data = self.db.get_messages_by_session(session_id, limit=1000)
 
         # Convert to Message objects
-        messages = []
-        for data in messages_data:
-            message = Message.from_dict(data)
-            messages.append(message)
+        messages = [Message(**data) for data in messages_data]
 
         # Filter by time if needed
         cutoff_time = datetime.now() - timedelta(hours=hours_back)
@@ -231,37 +213,6 @@ class ConversationMemory:
         messages.sort(key=lambda x: x.timestamp)
 
         return messages
-
-    def search_similar_conversations(self, query: str, limit: int = 5) -> List[Dict]:
-        """
-        Search for similar conversations using semantic similarity.
-
-        Args:
-            query: Search query
-            limit: Maximum results to return
-
-        Returns:
-            List of similar conversation results
-        """
-        # Encode query
-        query_embedding = encode_texts([query])[0].tolist()
-
-        # Search messages in PostgreSQL using vector similarity
-        results = self.db.search_similar_messages(query_embedding, limit=limit)
-
-        # Format results
-        formatted_results = []
-        for result in results:
-            formatted_results.append({
-                "session_id": result["session_id"],
-                "message_id": result["message_id"],
-                "content": result["content"],
-                "role": result["role"],
-                "timestamp": result["timestamp"],
-                "score": result["similarity"]
-            })
-
-        return formatted_results
 
     def get_context(self, session_id: str) -> Optional[ConversationContext]:
         """
@@ -369,32 +320,14 @@ class ConversationMemory:
 
         return cleaned_count
 
-    def get_memory_stats(self) -> Dict[str, Any]:
-        """
-        Get memory system statistics.
-
-        Returns:
-            Dictionary with memory statistics
-        """
-        total_messages = sum(len(msgs) for msgs in self.short_term_memory.values())
-
-        return {
-            "active_sessions": len(self.active_contexts),
-            "short_term_messages": total_messages,
-            "max_session_age_days": self.max_session_age_days,
-            "short_term_limit": self.short_term_limit,
-            "storage_backend": "PostgreSQL",
-            "qdrant_url": self.qdrant_url  # Kept for compatibility
-        }
-
     def _store_message(self, message: Message) -> None:
         """Store a message in PostgreSQL."""
         try:
-            # Create embedding for the message
-            embedding = encode_texts([message.content])[0]
-            # Convert to list if it's a numpy array
-            if hasattr(embedding, 'tolist'):
-                embedding = embedding.tolist()
+            embedding = None
+            if getattr(self, "store_embeddings", False):
+                embedding = encode_texts([message.content])[0]
+                if hasattr(embedding, 'tolist'):
+                    embedding = embedding.tolist()
 
             # Store in PostgreSQL
             self.db.insert_message(
@@ -413,15 +346,14 @@ class ConversationMemory:
     def _store_context(self, context: ConversationContext) -> None:
         """Store conversation context in PostgreSQL."""
         try:
-            # Create a text representation for embedding
-            context_text = f"Session {context.session_id} topic: {context.topic or 'general'}"
-            if context.user_id:
-                context_text += f" user: {context.user_id}"
-
-            embedding = encode_texts([context_text])[0]
-            # Convert to list if it's a numpy array
-            if hasattr(embedding, 'tolist'):
-                embedding = embedding.tolist()
+            embedding = None
+            if getattr(self, "store_embeddings", False):
+                context_text = f"Session {context.session_id} topic: {context.topic or 'general'}"
+                if context.user_id:
+                    context_text += f" user: {context.user_id}"
+                embedding = encode_texts([context_text])[0]
+                if hasattr(embedding, 'tolist'):
+                    embedding = embedding.tolist()
 
             # Store in PostgreSQL
             self.db.insert_context(
@@ -436,37 +368,6 @@ class ConversationMemory:
 
         except Exception as e:
             logger.error(f"Failed to store context in PostgreSQL: {e}")
-
-    def export_conversation(self, session_id: str, filepath: str) -> bool:
-        """
-        Export conversation history to a JSON file.
-
-        Args:
-            session_id: Session identifier
-            filepath: Path to export file
-
-        Returns:
-            Success status
-        """
-        try:
-            messages = self.get_recent_messages(session_id, limit=1000)
-
-            conversation_data = {
-                "session_id": session_id,
-                "exported_at": datetime.now().isoformat(),
-                "messages": [msg.to_dict() for msg in messages]
-            }
-
-            Path(filepath).parent.mkdir(parents=True, exist_ok=True)
-            with open(filepath, 'w', encoding='utf-8') as f:
-                json.dump(conversation_data, f, indent=2, ensure_ascii=False)
-
-            logger.info(f"Exported conversation {session_id} to {filepath}")
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to export conversation: {e}")
-            return False
 
     def close(self) -> None:
         """

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import fitz
 import docx  
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -21,13 +23,14 @@ class DocumentProcessor:
                 "success": True}
 
     def file_router(self, path):
-        if path.endswith('.pdf'):
+        extension = Path(path).suffix.lower()
+        if extension == '.pdf':
             return self.load_pdf(path)
-        elif path.endswith('.docx'):
+        if extension == '.docx':
             return self.load_docx(path)
-        else:
-            # Default to text loader
+        if extension == '.txt':
             return self.load_txt(path)
+        raise ValueError(f"Unsupported document extension: {extension}")
 
     def load_pdf(self, path):
         pdf = fitz.open(path)

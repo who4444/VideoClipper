@@ -1,18 +1,38 @@
 import logging
 import os
 from pathlib import Path
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple
 import re
 from PIL import Image  
 
 from config.config import Config
-import torch.nn as nn
 import torch
 from torch.utils.data import DataLoader, Dataset
 import open_clip
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+# Shared CLIP model — loaded once, used by both ingestion (FrameEncoder)
+# and the query pipeline (QdrantRAGPipeline).
+_clip_model = None
+_clip_preprocess = None
+
+
+def get_clip_model():
+    """Lazily load the CLIP model once. Returns (model, preprocess)."""
+    global _clip_model, _clip_preprocess
+    if _clip_model is None:
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        print(f"Loading CLIP model: {Config.CLIP_MODEL_NAME}...")
+        _clip_model, _, _clip_preprocess = open_clip.create_model_and_transforms(
+            model_name=Config.CLIP_MODEL_NAME,
+            pretrained=Config.CLIP_PRETRAINED,
+            precision='fp16' if device == 'cuda' else 'fp32'
+        )
+        _clip_model = _clip_model.to(device)
+        _clip_model.eval()
+    return _clip_model, _clip_preprocess
 
 
 class FrameDataset(Dataset):
@@ -77,7 +97,7 @@ class FrameDataset(Dataset):
                 video_id = match.group(1)
                 frame_num = int(match.group(2))
                 # Calculate timestamp based on frame number and FPS
-                timestamp = int(frame_num / self.fps) if self.fps > 0 else 0
+                timestamp = float(frame_num / self.fps) if self.fps > 0 else 0.0
                 return video_id, frame_num, timestamp
             else:
                 logger.warning(f"Filename {filename} did not match 'videoid_frame_frame_num' format.")
@@ -106,43 +126,33 @@ class FrameEncoder:
     def __init__(self, config: Config = None):
         self.config = config if config else Config()
         self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
-
-        print(f"Loading CLIP model: {self.config.CLIP_MODEL_NAME}...")
-        self.clip_model, _, self.preprocess = open_clip.create_model_and_transforms(
-            model_name=self.config.CLIP_MODEL_NAME,
-            pretrained=self.config.CLIP_PRETRAINED,
-            precision='fp16' if self.device == 'cuda' else 'fp32'
-        )
-        self.clip_model = self.clip_model.to(self.device)
-        self.clip_model.eval()
+        self.clip_model, self.preprocess = get_clip_model()
               
     def process_single_video(self, image_files: List[str]) -> np.ndarray:
-        """Process video frames and return embeddings array aligned with input image files.
-        
-        Args:
-            image_files: List of paths to frame images
-            
-        Returns:
-            np.ndarray: Embeddings array with shape (n_frames, embedding_dim)
-        """
+        """Process video frames and return embeddings aligned with valid input files."""
+        embeddings, _ = self.process_single_video_with_paths(image_files)
+        return embeddings
+
+    def process_single_video_with_paths(self, image_files: List[str]):
+        """Process frames and return (embeddings, matching frame paths)."""
         if not image_files:
             logger.warning("No image files provided")
-            return np.array([])
-            
-        # Normalize paths and filter existing files
+            return np.array([]), []
+
         image_files = [str(f) for f in image_files]
         existing_files = [f for f in image_files if Path(f).exists()]
-        
+
         if not existing_files:
             logger.error(f"No valid image files found. Checked paths: {image_files[:3]}...")
-            return np.array([])
-        
+            return np.array([]), []
+
         if len(existing_files) < len(image_files):
             logger.warning(f"Only {len(existing_files)}/{len(image_files)} image files exist")
-        
+
         video_name = Path(existing_files[0]).parent.name
         embeddings_list = []
-        
+        valid_paths = []
+
         try:
             dataset = FrameDataset(
                 image_files=existing_files,
@@ -163,7 +173,6 @@ class FrameEncoder:
                 if batch_tensors is None: 
                     continue
                 
-                # Move to device
                 if self.device == 'cuda':
                     batch_tensors = batch_tensors.half().to(self.device)
                 else:
@@ -171,24 +180,23 @@ class FrameEncoder:
                 
                 with torch.no_grad():
                     clip_features = self.clip_model.encode_image(batch_tensors)
-                    
                     clip_features = clip_features.cpu().numpy().astype(np.float32)
-                    # Normalize features
                     clip_features /= np.linalg.norm(clip_features, axis=1, keepdims=True)
                 
-                # Collect embeddings
-                for clip_emb in clip_features:
+                for index, clip_emb in enumerate(clip_features):
                     embeddings_list.append(clip_emb)
-            
-            if embeddings_list:
-                return np.array(embeddings_list, dtype=np.float32)
-            else:
+                    valid_paths.append(batch_metadata[index]["file_path"])
+
+            if not embeddings_list:
                 logger.error(f"No embeddings generated for video {video_name}")
-                return np.array([])
+                return np.array([]), []
+
+            if len(valid_paths) != len(embeddings_list):
+                raise RuntimeError("Frame metadata does not match generated embeddings")
+
+            return np.array(embeddings_list, dtype=np.float32), valid_paths
             
         except Exception as e:
             logger.error(f"Error processing video {video_name}: {str(e)}")
-            import traceback
-            traceback.print_exc()
-            return np.array([])
-        
+            return np.array([]), []
+

@@ -1,10 +1,11 @@
 import logging
-from typing import List, Dict, Optional
+from typing import List, Dict
 import numpy as np
 import torch
 from .hybrid_retriever import HybridRetriever
 from .reranker import reranker
 from ingestion.embeddings.text_encoder import encode_texts
+from ingestion.embeddings.frame_encoder import get_clip_model
 import open_clip
 from database.qdrant import QdrantDB
 from config.config import Config
@@ -24,9 +25,9 @@ class QdrantRAGPipeline:
                  frame_collection: str = "frame_embeddings",
                  embedding_dim: int = 1024,
                  frame_embedding_dim: int = 768,
-                 bm25_weight: float = 0.5,
-                 dense_weight: float = 0.5,
-                 reranker_top_k: int = 5,
+                 bm25_weight: float = None,
+                 dense_weight: float = None,
+                 reranker_top_k: int = None,
                  bm25_persist_path: str = None):
         """
         Initialize RAG pipeline for querying.
@@ -42,23 +43,16 @@ class QdrantRAGPipeline:
             reranker_top_k: Number of results after reranking
             bm25_persist_path: Path to persist BM25 index
         """
-        self.text_db = QdrantDB(
-            url=qdrant_url,
-            document_collection=text_collection,
-            frame_collection=frame_collection,
-            doc_dim=embedding_dim,
-            frame_dim=frame_embedding_dim
+        bm25_weight = Config.RAG_BM25_WEIGHT if bm25_weight is None else bm25_weight
+        dense_weight = Config.RAG_DENSE_WEIGHT if dense_weight is None else dense_weight
+        reranker_top_k = (
+            Config.RAG_RERANKER_TOP_K if reranker_top_k is None else reranker_top_k
         )
-        # Use same instance for both since QdrantDB now handles both collections
-        self.frame_db = self.text_db
+        self.text_db = QdrantDB(url=qdrant_url)
         
-        # Initialize CLIP model for frame encoding
-        self.clip_model, _, _ = open_clip.create_model_and_transforms(
-            Config.CLIP_MODEL_NAME, 
-            pretrained= Config.CLIP_PRETRAINED
-        )
+        # Shared CLIP model (same instance used by ingestion)
+        self.clip_model, _ = get_clip_model()
         self.clip_tokenizer = open_clip.get_tokenizer(Config.CLIP_MODEL_NAME)
-        self.clip_model.eval()
         
         self.hybrid_retriever = HybridRetriever(
             bm25_weight=bm25_weight,
@@ -74,8 +68,8 @@ class QdrantRAGPipeline:
         logger.info(f"QdrantRAGPipeline initialized (hybrid BM25 docs: "
                     f"{self.hybrid_retriever.bm25_doc_count})")
     
-    def query(self, query_text: str, retriever_top_k: int = 10,
-              use_hybrid: bool = True) -> List[Dict]:
+    def query(self, query_text: str, retriever_top_k: int = None,
+              use_hybrid: bool = True, content_id: str = None) -> List[Dict]:
         """
         Execute RAG query: retrieve from text + frame collections, optionally
         combine with BM25 keyword scores, then rerank.
@@ -84,11 +78,13 @@ class QdrantRAGPipeline:
             query_text: User query
             retriever_top_k: Number of candidates to retrieve before reranking
             use_hybrid: If True, combine BM25 + dense retrieval (default: True)
+            content_id: Optional content scope
             
         Returns:
             List of reranked results with scores from both collections
         """
         logger.info(f"Processing query (hybrid={use_hybrid}): {query_text}")
+        retriever_top_k = retriever_top_k or Config.RAG_RETRIEVER_TOP_K
         
         # Encode query with BGE-M3 for text documents
         text_embedding = encode_texts([query_text])[0]
@@ -97,6 +93,7 @@ class QdrantRAGPipeline:
         # Encode query with CLIP's text encoder for frame embeddings
         text_tokens = self.clip_tokenizer([query_text])
         with torch.no_grad():
+            text_tokens = text_tokens.to(next(self.clip_model.parameters()).device)
             frame_embedding = self.clip_model.encode_text(text_tokens)
         frame_embedding = frame_embedding.cpu().numpy()[0]
         
@@ -104,14 +101,15 @@ class QdrantRAGPipeline:
         all_results = self.text_db.search_both_collections(
             text_query_vector=text_embedding,
             frame_query_vector=frame_embedding,
-            limit=retriever_top_k
+            limit=retriever_top_k,
+            content_id=content_id,
         )
         
         # --- BM25 retrieval (text collection only) ---
         bm25_candidates = {}
         if use_hybrid and self.hybrid_retriever.bm25_ready:
             bm25_doc_ids, bm25_scores = self.hybrid_retriever.bm25_only_retrieve(
-                query_text, top_k=retriever_top_k * 2
+                query_text, top_k=retriever_top_k * 2, content_id=content_id
             )
             
             # Normalize BM25 scores to [0, 1]
@@ -133,32 +131,18 @@ class QdrantRAGPipeline:
         # --- Merge dense + BM25 scores ---
         candidate_map = {}  # doc_id -> candidate dict
 
-        # Process Qdrant dense results
-        # Normalize dense scores per collection for fair comparison
-        doc_results = [r for r in all_results if r.get("collection_type") == "document"]
-        frame_results = [r for r in all_results if r.get("collection_type") == "frame"]
-
-        for result_set in [doc_results, frame_results]:
-            if not result_set:
-                continue
-            scores = [r["score"] for r in result_set]
-            max_s = max(scores)
-            min_s = min(scores)
-            range_s = max_s - min_s if max_s != min_s else 1
-
-            for result in result_set:
-                doc_id = result["payload"].get("doc_id", "")
-                norm_dense_score = (result["score"] - min_s) / range_s
-
-                candidate_map[doc_id] = {
-                    "doc_id": doc_id,
-                    "text": result["payload"].get("text", ""),
-                    "metadata": {k: v for k, v in result["payload"].items()
-                                if k not in ["doc_id", "text"]},
-                    "dense_score": norm_dense_score,
-                    "bm25_score": 0.0,
-                    "collection_type": result["collection_type"]
-                }
+        # Qdrant results are already score-normalized per collection
+        for result in all_results:
+            doc_id = result["payload"].get("doc_id", "")
+            candidate_map[doc_id] = {
+                "doc_id": doc_id,
+                "text": result["payload"].get("text", ""),
+                "metadata": {k: v for k, v in result["payload"].items()
+                            if k not in ["text", "frame_path"]},
+                "dense_score": result["score"],
+                "bm25_score": 0.0,
+                "collection_type": result["collection_type"]
+            }
 
         # Merge BM25 scores into candidates
         bm25_w = self.hybrid_retriever.bm25_weight
@@ -310,29 +294,32 @@ class QdrantRAGPipeline:
             return []
         
         candidate_texts = [c.get("text", "") for c in candidates]
-        
-        # Filter out empty texts
         valid_indices = [i for i, t in enumerate(candidate_texts) if t.strip()]
+        visual_indices = [
+            i for i, text in enumerate(candidate_texts)
+            if not text.strip()
+            and candidates[i].get("dense_score", 0.0) >= Config.RAG_MIN_FRAME_SCORE
+        ]
         if not valid_indices:
             return candidates[:self.reranker_top_k]
-        
+
+        reserve_visual = 1 if visual_indices and self.reranker_top_k > 1 else 0
+        text_slots = max(0, self.reranker_top_k - reserve_visual)
         valid_texts = [candidate_texts[i] for i in valid_indices]
         valid_candidates = [candidates[i] for i in valid_indices]
-        
-        # Get reranked texts
-        reranked_texts = reranker(query, valid_texts, self.reranker_top_k)
-        
-        # Match reranked texts back to candidates by index (more robust than text matching)
-        reranked_results = []
-        used = set()
-        for reranked_text in reranked_texts:
-            for i, candidate in enumerate(valid_candidates):
-                if i not in used and candidate.get("text", "") == reranked_text:
-                    reranked_results.append(candidate)
-                    used.add(i)
-                    break
-        
-        return reranked_results[:self.reranker_top_k]
+        visual_candidates = [candidates[i] for i in visual_indices[:reserve_visual]]
+
+        if text_slots == 0:
+            return visual_candidates[:self.reranker_top_k]
+
+        try:
+            reranked_indices = reranker(query, valid_texts, text_slots)
+        except Exception as e:
+            logger.warning(f"Reranker unavailable, using hybrid order: {e}")
+            return (valid_candidates[:text_slots] + visual_candidates)[:self.reranker_top_k]
+
+        reranked = [valid_candidates[i] for i in reranked_indices if i < len(valid_candidates)]
+        return (reranked + visual_candidates)[:self.reranker_top_k]
     
     def format_sources(self, results: List[Dict]) -> List[Dict]:
         """
@@ -347,12 +334,17 @@ class QdrantRAGPipeline:
         formatted_sources = []
         
         for result in results:
-            metadata = result.get("metadata", {})
-            modality = metadata.get("modality", "unknown")
+            metadata = dict(result.get("metadata") or {})
+            metadata.pop("frame_path", None)
+            modality = metadata.get("modality")
+            if not modality:
+                modality = (
+                    "text"
+                    if metadata.get("type") in {"transcript", "document"}
+                    else "unknown"
+                )
             
             if modality == "text":
-                source_type = metadata.get("type", "document").upper()
-                
                 # Handle different text types
                 if metadata.get("type") == "transcript":
                     # Transcript source
@@ -377,7 +369,12 @@ class QdrantRAGPipeline:
                     })
                 else:
                     # Document source
-                    doc_id = metadata.get("doc_id", "Unknown Document")
+                    doc_id = (
+                        metadata.get("doc_name")
+                        or metadata.get("doc_id")
+                        or result.get("doc_id")
+                        or "Unknown Document"
+                    )
                     formatted_sources.append({
                         "type": "Document",
                         "source": doc_id,
@@ -401,6 +398,7 @@ class QdrantRAGPipeline:
                     "source": f"{video_id} (Frame {frame_num})",
                     "time": time_str,
                     "frame_num": frame_num,
+                    "content": f"Visual frame at {time_str}",
                     "metadata": metadata
                 })
             
@@ -415,6 +413,15 @@ class QdrantRAGPipeline:
         
         return formatted_sources
     
+    def delete_content(self, content_id: str) -> Dict:
+        vector_collections = self.text_db.delete_content_vectors(content_id)
+        bm25_documents = self.hybrid_retriever.remove_content(content_id)
+        return {
+            "content_id": content_id,
+            "vector_collections": vector_collections,
+            "bm25_documents": bm25_documents,
+        }
+
     def get_stats(self) -> Dict:
         """
         Get RAG system statistics including BM25 index status.
@@ -423,7 +430,7 @@ class QdrantRAGPipeline:
             Dict with system statistics
         """
         text_info = self.text_db.get_collection_info()
-        frame_info = self.frame_db.get_collection_info()
+        frame_info = self.text_db.get_collection_info(collection_type="frame")
         
         return {
             "text_collection": self.text_collection,

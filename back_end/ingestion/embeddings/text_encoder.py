@@ -1,12 +1,15 @@
 from FlagEmbedding import BGEM3FlagModel
+import torch
 
 model = None
 
 def get_model():
     global model
     if model is None:
-        model = BGEM3FlagModel('BAAI/bge-m3',  
-                               use_fp16=True)
+        model = BGEM3FlagModel(
+            'BAAI/bge-m3',
+            use_fp16=torch.cuda.is_available(),
+        )
     return model
 
 def encode_texts(chunks):

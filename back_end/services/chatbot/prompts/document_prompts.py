@@ -1,6 +1,4 @@
-from llama_index.core import PromptTemplate
-
-DOC_PROMPT = """
+doc_prompt = """
 document_rag:
   system: |
     You are a precise and helpful assistant for a document retrieval system.
@@ -22,4 +20,4 @@ document_rag:
 
     Answer:
     """
-doc_prompt = PromptTemplate(DOC_PROMPT)
+DOC_PROMPT = doc_prompt

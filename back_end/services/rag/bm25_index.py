@@ -1,4 +1,5 @@
 import logging
+import os
 import pickle
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
@@ -37,15 +38,18 @@ class BM25Index:
         if persist_path and Path(persist_path).exists():
             self.load_from_disk(persist_path)
 
-    def _ensure_fresh(self):
+    def _ensure_fresh(self, persist: bool = True):
         """Rebuild BM25 model if there are pending documents not yet indexed."""
         if self._dirty and self._pending_ids:
+            pending_count = len(self._pending_ids)
             all_docs = self.documents + self._pending_docs
             all_ids = self.doc_ids + self._pending_ids
             all_meta = self.metadata + self._pending_meta
             self._build_internal(all_docs, all_ids, all_meta)
-            logger.debug(f"BM25 index rebuilt with {len(self._pending_ids)} new docs "
+            logger.debug(f"BM25 index rebuilt with {pending_count} new docs "
                          f"(total: {len(all_docs)})")
+            if persist and self.persist_path:
+                self._persist()
 
     def _build_internal(self, documents: List[str], doc_ids: List[str],
                         metadata: List[Dict]) -> None:
@@ -115,7 +119,8 @@ class BM25Index:
         """Force rebuild with all pending documents."""
         self._ensure_fresh()
 
-    def retrieve(self, query: str, top_k: int = 5) -> Tuple[List[str], List[float]]:
+    def retrieve(self, query: str, top_k: int = 5,
+                 content_id: str = None) -> Tuple[List[str], List[float]]:
         """Retrieve top-k documents using BM25 scoring. Triggers flush if dirty."""
         self._ensure_fresh()
 
@@ -126,28 +131,20 @@ class BM25Index:
         tokenized_query = self._tokenize(query)
         scores = self.bm25.get_scores(tokenized_query)
 
-        top_indices = np.argsort(scores)[::-1][:top_k]
+        indices = np.argsort(scores)[::-1]
+        if content_id:
+            indices = [
+                int(i) for i in indices
+                if i < len(self.metadata)
+                and self.metadata[i]
+                and self.metadata[i].get("content_id") == content_id
+            ]
 
+        top_indices = indices[:top_k]
         top_doc_ids = [self.doc_ids[i] for i in top_indices]
         top_scores = [float(scores[i]) for i in top_indices]
 
         return top_doc_ids, top_scores
-
-    def retrieve_with_metadata(self, query: str, top_k: int = 5) -> List[Dict]:
-        """Retrieve top-k documents with all metadata."""
-        doc_ids, scores = self.retrieve(query, top_k)
-
-        results = []
-        for doc_id, score in zip(doc_ids, scores):
-            idx = self.doc_ids.index(doc_id)
-            results.append({
-                'doc_id': doc_id,
-                'score': float(score),
-                'text': self.documents[idx],
-                'metadata': self.metadata[idx]
-            })
-
-        return results
 
     @staticmethod
     def _tokenize(text: str) -> List[str]:
@@ -155,10 +152,40 @@ class BM25Index:
         text = re.sub(r'[^\w\s]', ' ', text)
         return [token for token in text.split() if len(token) > 1]
 
-    def update_index(self, documents: List[str], doc_ids: List[str],
-                    metadata: List[Dict] = None) -> None:
-        """Update index with new documents. Uses incremental add."""
-        self.add_documents(documents, doc_ids, metadata)
+    def remove_by_content_id(self, content_id: str) -> int:
+        if not content_id:
+            return 0
+
+        self._ensure_fresh(persist=False)
+        keep = [
+            i for i, meta in enumerate(self.metadata)
+            if not meta or meta.get("content_id") != content_id
+        ]
+        removed = len(self.metadata) - len(keep)
+        if removed == 0:
+            return 0
+
+        documents = [self.documents[i] for i in keep]
+        doc_ids = [self.doc_ids[i] for i in keep]
+        metadata = [self.metadata[i] for i in keep]
+
+        if documents:
+            self._build_internal(documents, doc_ids, metadata)
+        else:
+            self.bm25 = None
+            self.documents = []
+            self.doc_ids = []
+            self.metadata = []
+            self._pending_docs.clear()
+            self._pending_ids.clear()
+            self._pending_meta.clear()
+            self._dirty = False
+
+        if self.persist_path:
+            self._persist()
+
+        logger.info(f"Removed {removed} BM25 documents for content {content_id}")
+        return removed
 
     def get_document(self, doc_id: str) -> Optional[Dict]:
         """Get a document by its ID (searches both committed and pending)."""
@@ -175,8 +202,10 @@ class BM25Index:
 
     def save_to_disk(self, path: str = None) -> bool:
         """Persist the BM25 index to disk (flushes pending docs first)."""
-        self._ensure_fresh()
+        self._ensure_fresh(persist=False)
+        return self._persist(path)
 
+    def _persist(self, path: str = None) -> bool:
         save_path = path or self.persist_path
         if not save_path:
             logger.warning("No persist path specified for BM25 index")
@@ -185,6 +214,7 @@ class BM25Index:
         try:
             save_path = Path(save_path)
             save_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = save_path.with_name(f"{save_path.name}.tmp")
 
             data = {
                 "documents": self.documents,
@@ -193,8 +223,9 @@ class BM25Index:
                 "k1": self.k1,
                 "b": self.b,
             }
-            with open(save_path, "wb") as f:
+            with open(temp_path, "wb") as f:
                 pickle.dump(data, f)
+            os.replace(temp_path, save_path)
 
             logger.info(f"BM25 index saved to {save_path} ({len(self.documents)} documents)")
             return True

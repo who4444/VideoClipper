@@ -1,6 +1,4 @@
-from llama_index.core import PromptTemplate
-
-VIDEO_PROMPT = """
+video_prompt = """
 video_rag:
   system: |
     You are a precise and helpful assistant for a video retrieval system.
@@ -22,4 +20,3 @@ video_rag:
 
     Answer:
     """
-video_prompt = PromptTemplate(VIDEO_PROMPT)

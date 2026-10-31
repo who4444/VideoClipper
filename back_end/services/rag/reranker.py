@@ -36,7 +36,7 @@ def reranker(query, contexts, top_k):
         top_k: Number of top results to return
         
     Returns:
-        List of top-k contexts sorted by relevance
+        List of top-k indices into `contexts`, sorted by relevance
     """
     if not contexts:
         return []
@@ -51,5 +51,4 @@ def reranker(query, contexts, top_k):
         scores = [scores]
 
     top_k_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
-    top_k_contexts = [contexts[i] for i in top_k_indices]
-    return top_k_contexts
+    return top_k_indices

@@ -60,7 +60,7 @@ class PostgresDB:
     def _put_conn(self, conn):
         self._pool.putconn(conn)
 
-    def _execute(self, fn: Callable, read_only: bool = False):
+    def _execute(self, fn: Callable):
         """Execute a database operation with connection management and retry."""
         last_exc = None
         for attempt in range(MAX_RETRIES):
@@ -213,7 +213,7 @@ class PostgresDB:
                     ORDER BY upload_time DESC;
                 """)
                 return [dict(row) for row in cursor.fetchall()]
-        return self._execute(_do, read_only=True)
+        return self._execute(_do)
 
     def get_content_by_id(self, content_id: str) -> Optional[Dict[str, Any]]:
         def _do(conn):
@@ -226,7 +226,7 @@ class PostgresDB:
                 """, (content_id,))
                 result = cursor.fetchone()
                 return dict(result) if result else None
-        return self._execute(_do, read_only=True)
+        return self._execute(_do)
 
     def delete_content(self, content_id: str) -> bool:
         def _do(conn):
@@ -236,9 +236,11 @@ class PostgresDB:
         return self._execute(_do)
 
     def recover_stuck_tasks(self, stuck_minutes: int = 30) -> int:
-        """Mark content stuck in transient states as failed (e.g., after restart).
-        Only fails content that hasn't exceeded max retries."""
-        MAX_RETRIES = 3
+        """Mark content stuck in transient states as failed after a restart.
+
+        Interrupted jobs are not requeued automatically. Marking them failed
+        makes them visible and retryable through POST /content/{id}/retry.
+        """
 
         def _do(conn):
             with conn.cursor() as cursor:
@@ -248,30 +250,14 @@ class PostgresDB:
                         error = 'Task interrupted (server restart or crash)',
                         updated_at = CURRENT_TIMESTAMP
                     WHERE status IN ('processing', 'downloading')
-                      AND retry_count >= %s
                       AND updated_at < CURRENT_TIMESTAMP - make_interval(mins => %s);
-                """, (MAX_RETRIES, stuck_minutes))
-                failed = cursor.rowcount
+                """, (stuck_minutes,))
+                recovered = cursor.rowcount
 
-                if failed > 0:
-                    logger.warning(f"Marked {failed} exhausted tasks as failed")
+                if recovered > 0:
+                    logger.warning(f"Marked {recovered} stuck task(s) as failed")
 
-                cursor.execute("""
-                    SELECT content_id, name, content_type, retry_count
-                    FROM content_uploads
-                    WHERE status IN ('processing', 'downloading')
-                      AND retry_count < %s
-                      AND updated_at < CURRENT_TIMESTAMP - make_interval(mins => %s);
-                """, (MAX_RETRIES, stuck_minutes))
-                stuck = [dict(row) for row in cursor.fetchall()]
-
-                if stuck:
-                    logger.warning(f"Found {len(stuck)} stuck task(s) eligible for retry")
-                    for task in stuck:
-                        logger.info(f"  Stuck: {task['content_id']} ({task['name']}) "
-                                    f"retries={task['retry_count']}")
-
-                return failed + len(stuck)
+                return recovered
 
         return self._execute(_do)
 
@@ -294,7 +280,7 @@ class PostgresDB:
 
     def insert_message(self, message_id: str, session_id: str, role: str,
                       content: str, timestamp: datetime, metadata: Dict[str, Any],
-                      embedding: List[float]) -> None:
+                      embedding: Optional[List[float]]) -> None:
         def _do(conn):
             with conn.cursor() as cursor:
                 cursor.execute("""
@@ -309,7 +295,7 @@ class PostgresDB:
 
     def insert_context(self, session_id: str, user_id: Optional[str], topic: Optional[str],
                       last_activity: datetime, preferences: Dict[str, Any],
-                      custom_data: Dict[str, Any], embedding: List[float]) -> None:
+                      custom_data: Dict[str, Any], embedding: Optional[List[float]]) -> None:
         def _do(conn):
             with conn.cursor() as cursor:
                 cursor.execute("""
@@ -337,7 +323,7 @@ class PostgresDB:
                     LIMIT %s;
                 """, (session_id, limit))
                 return [dict(row) for row in cursor.fetchall()]
-        return self._execute(_do, read_only=True)
+        return self._execute(_do)
 
     def get_context(self, session_id: str) -> Optional[Dict[str, Any]]:
         def _do(conn):
@@ -349,33 +335,7 @@ class PostgresDB:
                 """, (session_id,))
                 result = cursor.fetchone()
                 return dict(result) if result else None
-        return self._execute(_do, read_only=True)
-
-    def search_similar_messages(self, embedding: List[float], limit: int = 10) -> List[Dict[str, Any]]:
-        def _do(conn):
-            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
-                cursor.execute("""
-                    SELECT message_id, session_id, role, content, timestamp, metadata,
-                           1 - (embedding <=> %s::vector) as similarity
-                    FROM messages
-                    ORDER BY embedding <=> %s::vector
-                    LIMIT %s;
-                """, (embedding, embedding, limit))
-                return [dict(row) for row in cursor.fetchall()]
-        return self._execute(_do, read_only=True)
-
-    def search_similar_contexts(self, embedding: List[float], limit: int = 10) -> List[Dict[str, Any]]:
-        def _do(conn):
-            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
-                cursor.execute("""
-                    SELECT session_id, user_id, topic, last_activity, preferences, custom_data,
-                           1 - (embedding <=> %s::vector) as similarity
-                    FROM conversation_contexts
-                    ORDER BY embedding <=> %s::vector
-                    LIMIT %s;
-                """, (embedding, embedding, limit))
-                return [dict(row) for row in cursor.fetchall()]
-        return self._execute(_do, read_only=True)
+        return self._execute(_do)
 
     def cleanup_old_sessions(self, max_age_days: int) -> int:
         def _do(conn):

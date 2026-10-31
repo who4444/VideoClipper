@@ -1,7 +1,7 @@
 """
 Generation evaluation metrics for the WhoLM RAG pipeline.
 
-Uses LLM-as-judge (via Gemini) to evaluate:
+Uses LLM-as-judge (via DeepSeek) to evaluate:
   - Faithfulness: Is the answer grounded in the provided context?
   - Answer Relevance: Does the answer address the user's question?
 """
@@ -13,12 +13,12 @@ logger = logging.getLogger(__name__)
 
 
 def _get_gemini_judge():
-    """Get the Gemini LLM for evaluation (lazy-loaded)."""
+    """Get the DeepSeek LLM for evaluation (lazy-loaded)."""
     try:
         from services.chatbot.gemini_client import generate_response
         return generate_response
     except ImportError:
-        logger.warning("Gemini client not available, using fallback scoring")
+        logger.warning("DeepSeek client not available, using fallback scoring")
         return None
 
 
@@ -30,7 +30,7 @@ def faithfulness_score(answer: str, context: str, generate_fn=None) -> Dict[str,
     Args:
         answer: The generated answer
         context: The retrieved context used for generation
-        generate_fn: Optional generation function (defaults to Gemini)
+        generate_fn: Optional generation function (defaults to DeepSeek)
 
     Returns:
         Dict with 'score' (0-1), 'reasoning', and 'verdict'
@@ -87,7 +87,7 @@ def answer_relevance_score(answer: str, question: str, generate_fn=None) -> Dict
     Args:
         answer: The generated answer
         question: The user's original question
-        generate_fn: Optional generation function (defaults to Gemini)
+        generate_fn: Optional generation function (defaults to DeepSeek)
 
     Returns:
         Dict with 'score' (0-1), 'reasoning', and 'verdict'
@@ -198,7 +198,7 @@ class GenerationEvaluator:
     def __init__(self, use_llm_judge: bool = True):
         """
         Args:
-            use_llm_judge: Whether to use LLM-as-judge (requires Gemini API key)
+            use_llm_judge: Whether to use LLM-as-judge (requires DeepSeek API key)
         """
         self.use_llm_judge = use_llm_judge
         self.results: List[Dict[str, Any]] = []

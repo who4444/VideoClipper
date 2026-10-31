@@ -1,19 +1,18 @@
 import logging
-import os
+import shutil
 from pathlib import Path
-from typing import Dict, Any, List
-import tempfile
+from typing import Dict, Any
 import numpy as np
 from datetime import datetime
 from threading import Lock
 
 from ingestion.vector_ingester import VectorIngester
-from ingestion.processing.video_processing.audio_processor import AudioProcessor
 from ingestion.processing.video_processing.frame_processor import FrameExtractor
 from ingestion.processing.document_processing.document_processor import DocumentProcessor
 from ingestion.embeddings.text_encoder import encode_texts
 from ingestion.embeddings.frame_encoder import FrameEncoder
 from config.config import Config
+from ingestion.validation import require_successful_ingest
 
 logger = logging.getLogger(__name__)
 
@@ -81,21 +80,48 @@ def process_video_upload(file_path: str, video_name: str, content_id: str = None
 
         # Initialize processing components
         ingester = VectorIngester()
-        audio_processor = AudioProcessor()
-        frame_extractor = FrameExtractor()
-        frame_encoder = FrameEncoder()
+        frame_extractor = None
+        frame_encoder = None
+        transcript_result = []
+        frames_result = []
 
         # Step 1: Extract audio and transcribe
-        logger.info("Step 1: Extracting audio and transcribing...")
-        if content_id:
-            update_status(content_id, "processing", {"stage": "transcribing"})
-        transcript_result = audio_processor.process_audio(file_path, Config.TEMP_DIR)
+        if Config.DISABLE_AUDIO_TRANSCRIPTION:
+            logger.info("Step 1: Skipping audio transcription (DISABLE_AUDIO_TRANSCRIPTION=true)")
+            if content_id:
+                update_status(content_id, "processing", {
+                    "stage": "transcription_skipped",
+                    "audio_transcription_disabled": True
+                })
+        else:
+            from ingestion.processing.video_processing.audio_processor import AudioProcessor
+
+            logger.info("Step 1: Extracting audio and transcribing...")
+            if content_id:
+                update_status(content_id, "processing", {"stage": "transcribing"})
+            audio_processor = AudioProcessor()
+            transcript_result = audio_processor.process_audio(file_path, Config.TEMP_DIR)
 
         # Step 2: Extract frames
-        logger.info("Step 2: Extracting video frames...")
-        if content_id:
-            update_status(content_id, "processing", {"stage": "extracting_frames"})
-        frames_result = frame_extractor.process_video(file_path, Config.DEDUP_THRESHOLD, Config.DEDUP_WINDOW)
+        if Config.DISABLE_FRAME_EXTRACTION:
+            logger.info("Step 2: Skipping video frame extraction (DISABLE_FRAME_EXTRACTION=true)")
+            if content_id:
+                update_status(content_id, "processing", {
+                    "stage": "frames_skipped",
+                    "frame_extraction_disabled": True
+                })
+        else:
+            logger.info("Step 2: Extracting video frames...")
+            if content_id:
+                update_status(content_id, "processing", {"stage": "extracting_frames"})
+            frame_extractor = FrameExtractor()
+            frame_encoder = FrameEncoder()
+            frames_result = frame_extractor.process_video(
+                file_path,
+                Config.DEDUP_THRESHOLD,
+                Config.DEDUP_WINDOW,
+                output_name=content_id or video_name,
+            )
 
         # Step 3: Generate embeddings and store
         logger.info("Step 3: Generating and storing embeddings...")
@@ -118,18 +144,24 @@ def process_video_upload(file_path: str, video_name: str, content_id: str = None
             transcript_embeddings_array = np.array(transcript_embeddings)
             
             # Push transcript embeddings to Qdrant
-            ingester.push_video_transcript(
+            transcript_ingest = ingester.push_video_transcript(
                 video_id=video_name,
                 transcript_chunks=transcript_result,
-                embeddings=transcript_embeddings_array
+                embeddings=transcript_embeddings_array,
+                content_id=content_id,
             )
+            require_successful_ingest(transcript_ingest)
             logger.info(f"Stored {len(transcript_texts)} transcript chunks")
 
             # Index into BM25 for hybrid retrieval
             if rag_pipeline is not None:
-                doc_ids = [f"doc_{video_name}_{i}" for i in range(len(transcript_texts))]
+                doc_ids = [
+                    ingester._generate_doc_id(f"{content_id or video_name}_{i}", chunk["text"])
+                    for i, chunk in enumerate(transcript_result)
+                ]
                 metadata_list = [
-                    {"type": "transcript", "video_id": video_name,
+                    {"modality": "text", "type": "transcript",
+                     "video_id": video_name, "content_id": content_id,
                      "start_time": chunk.get("start", 0), "end_time": chunk.get("end", 0)}
                     for chunk in transcript_result
                 ]
@@ -139,19 +171,26 @@ def process_video_upload(file_path: str, video_name: str, content_id: str = None
         # Frame embeddings: encode → store in Qdrant
         if frames_result:
             logger.info("Processing frame embeddings...")
-            frame_embeddings = frame_encoder.process_single_video(frames_result)
+            frame_embeddings, valid_frames = frame_encoder.process_single_video_with_paths(
+                frames_result
+            )
 
-            # Only store if embeddings were generated successfully
-            if len(frame_embeddings) > 0:
-                # Filter to only frames that have embeddings (in case some failed)
-                valid_frames = frames_result[:len(frame_embeddings)]
-                if len(valid_frames) == len(frame_embeddings):
-                    ingester.push_frame_embeddings(valid_frames, frame_embeddings)
-                    logger.info(f"Stored {len(valid_frames)} frame embeddings")
-                else:
-                    logger.warning(f"Skipped frame storage: {len(valid_frames)} frames but {len(frame_embeddings)} embeddings")
+            if len(frame_embeddings) > 0 and len(valid_frames) == len(frame_embeddings):
+                frame_ingest = ingester.push_frame_embeddings(
+                    valid_frames,
+                    frame_embeddings,
+                    content_id=content_id,
+                    video_id=video_name,
+                )
+                require_successful_ingest(frame_ingest)
+                logger.info(f"Stored {len(valid_frames)} frame embeddings")
             else:
-                logger.warning(f"No frame embeddings generated for {len(frames_result)} frames")
+                logger.warning(
+                    f"No aligned frame embeddings generated for {len(frames_result)} frames"
+                )
+
+        if not transcript_result and not frames_result:
+            raise ValueError("No transcript or frames were extracted from the video")
 
         logger.info(f"Successfully processed video: {video_name}")
         if content_id:
@@ -175,6 +214,9 @@ def process_video_upload(file_path: str, video_name: str, content_id: str = None
         if content_id:
             update_status(content_id, "failed", {"error": str(e)})
         return {"success": False, "error": str(e)}
+    finally:
+        frame_dir = Path(Config.TEMP_DIR) / (content_id or video_name)
+        shutil.rmtree(frame_dir, ignore_errors=True)
 
 def process_document_upload(file_path: str, doc_name: str, content_id: str = None,
                             rag_pipeline=None) -> Dict[str, Any]:
@@ -231,17 +273,23 @@ def process_document_upload(file_path: str, doc_name: str, content_id: str = Non
             doc_id=doc_name,
             text_chunks=text_chunks,
             embeddings=embeddings_array,
-            batch_size=100
+            batch_size=100,
+            content_id=content_id,
         )
 
         if not ingest_result:
             raise ValueError("Failed to store embeddings in Qdrant")
+        require_successful_ingest(ingest_result)
 
         # Index into BM25 for hybrid retrieval
         if rag_pipeline is not None:
-            doc_ids = [f"doc_{doc_name}_{i}" for i in range(len(text_chunks))]
+            doc_ids = [
+                ingester._generate_doc_id(f"{content_id or doc_name}_{i}", chunk)
+                for i, chunk in enumerate(text_chunks)
+            ]
             metadata_list = [
-                {"type": "document", "doc_name": doc_name, "chunk_index": i}
+                {"modality": "text", "type": "document", "doc_name": doc_name,
+                 "content_id": content_id, "chunk_index": i}
                 for i in range(len(text_chunks))
             ]
             rag_pipeline.add_to_bm25_index(text_chunks, doc_ids, metadata_list)
