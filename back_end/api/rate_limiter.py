@@ -3,6 +3,7 @@ import logging
 from collections import defaultdict
 from fastapi import Request, HTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         client = request.client.host if request.client else "unknown"
         if not self.limiter.is_allowed(client):
             logger.warning(f"Rate limit hit for {client}")
-            raise HTTPException(status_code=429, detail="Too many requests. Slow down.")
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many requests. Slow down."},
+                headers={"Retry-After": str(int(self.limiter.window))},
+            )
 
         self.limiter.hit(client)
         return await call_next(request)
@@ -62,5 +67,9 @@ def check_chat_rate_limit(request: Request) -> None:
     client = request.client.host if request.client else "unknown"
     if not chat_limiter.is_allowed(client):
         logger.warning(f"Chat rate limit hit for {client}")
-        raise HTTPException(status_code=429, detail="Too many chat requests. Slow down.")
+        raise HTTPException(
+            status_code=429,
+            detail="Too many chat requests. Slow down.",
+            headers={"Retry-After": str(int(chat_limiter.window))},
+        )
     chat_limiter.hit(client)

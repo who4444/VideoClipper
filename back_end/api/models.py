@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 class ChatRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=5000, description="User question")
     session_id: Optional[str] = Field(None, max_length=255)
+    content_id: Optional[str] = Field(None, max_length=255)
 
 
 class ChatResponse(BaseModel):
@@ -35,5 +36,12 @@ class ProcessRequest(BaseModel):
 
 
 class YouTubeUploadRequest(BaseModel):
-    youtube_url: str = Field(..., min_length=10, max_length=500,
-                            pattern=r'^https?://(www\.)?(youtube\.com|youtu\.be)/.+')
+    youtube_url: str = Field(
+        ...,
+        min_length=10,
+        max_length=500,
+        pattern=(
+            r'^https?://(www\.|m\.)?(youtube\.com/watch\?v=|youtu\.be/)'
+            r'[A-Za-z0-9_-]{11}([&?].*)?$'
+        ),
+    )

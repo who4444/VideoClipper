@@ -1,4 +1,6 @@
 import os
+import hmac
+import re
 import uuid
 import logging
 from pathlib import Path
@@ -12,7 +14,11 @@ from .models import ChatRequest, ChatResponse, UploadResponse, YouTubeUploadRequ
 from .rate_limiter import check_chat_rate_limit
 from services.chatbot.chatbot_with_memory import WhoLM
 from ingestion.processing_functions import process_video_upload, process_document_upload
+from ingestion.validation import build_ytdlp_command, validate_upload_size
 from database.postgres import PostgresDB
+from database.qdrant import QdrantDB
+from services.rag.bm25_index import BM25Index
+from services.rag.hybrid_retriever import DEFAULT_BM25_PERSIST_PATH
 from config.config import Config
 
 logger = logging.getLogger(__name__)
@@ -40,7 +46,7 @@ try:
     content_db = PostgresDB()
     logger.info("PostgresDB initialized for content tracking")
     # Recover tasks stuck in transient states from previous crash/restart
-    stuck_count = content_db.recover_stuck_tasks(stuck_minutes=30)
+    stuck_count = content_db.recover_stuck_tasks(stuck_minutes=Config.STUCK_TASK_MINUTES)
     if stuck_count > 0:
         logger.info(f"Recovered {stuck_count} stuck task(s) from previous run")
 except Exception as e:
@@ -55,13 +61,13 @@ def _verify_admin(admin_key: str = Header(None, alias="X-Admin-Key")):
     """Verify admin API key. Raises 401 if key is configured but missing/wrong."""
     if not ADMIN_API_KEY:
         raise HTTPException(status_code=501, detail="Admin API not configured")
-    if not admin_key or admin_key != ADMIN_API_KEY:
+    if not admin_key or not hmac.compare_digest(admin_key, ADMIN_API_KEY):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
 def _internal_error(e: Exception, message: str = "Internal server error"):
     """Log full error, return generic message to client."""
-    logger.error(f"{message}: {str(e)}")
+    logger.exception(f"{message}: {str(e)}")
     raise HTTPException(status_code=500, detail=message)
 
 
@@ -76,12 +82,20 @@ async def get_upload_url(request: SupabaseUploadRequest):
     """Generate presigned URL for Supabase upload"""
     try:
         allowed_video_types = {"video/mp4", "video/avi", "video/quicktime", "video/x-msvideo", "video/webm"}
-        allowed_doc_types = {"application/pdf", "text/plain", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/msword"}
+        allowed_doc_types = {
+            "application/pdf",
+            "text/plain",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        }
+        allowed_video_extensions = {".mp4", ".avi", ".mov", ".webm"}
+        allowed_doc_extensions = {".pdf", ".txt", ".docx"}
 
         if request.content_type in allowed_video_types:
             content_type = "video"
+            allowed_extensions = allowed_video_extensions
         elif request.content_type in allowed_doc_types:
             content_type = "document"
+            allowed_extensions = allowed_doc_extensions
         else:
             raise HTTPException(
                 status_code=400,
@@ -91,6 +105,11 @@ async def get_upload_url(request: SupabaseUploadRequest):
         ext = Path(request.filename).suffix.lower()
         if not ext:
             raise HTTPException(status_code=400, detail="File extension missing")
+        if ext not in allowed_extensions:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File extension '{ext}' does not match content type",
+            )
 
         object_key = f"uploads/{uuid.uuid4()}{ext}"
         content_id = str(uuid.uuid4())
@@ -108,8 +127,12 @@ async def get_upload_url(request: SupabaseUploadRequest):
                 status="pending_upload"
             )
 
+        upload_url = signed_url.get("signed_url") or signed_url.get("signedUrl")
+        if not upload_url:
+            raise HTTPException(status_code=500, detail="Upload URL missing from storage provider")
+
         return {
-            "upload_url": signed_url["signedUrl"],
+            "upload_url": upload_url,
             "storage_path": object_key,
             "content_id": content_id,
             "expires_in": 900
@@ -165,7 +188,9 @@ async def upload_youtube_video(
         youtube_url = request.youtube_url
         content_id = str(uuid.uuid4())
 
-        video_display_name = f"YouTube Video ({youtube_url.split('v=')[-1][:11]})"
+        match = re.search(r'(?:v=|youtu\.be/|embed/)([A-Za-z0-9_-]{11})', youtube_url)
+        video_id = match.group(1) if match else "unknown"
+        video_display_name = f"YouTube Video ({video_id})"
         if content_db:
             content_db.insert_content(
                 content_id=content_id,
@@ -202,7 +227,12 @@ async def chat(chat_request: ChatRequest, request: Request):
         bot = _get_chatbot()
         loop = asyncio.get_event_loop()
         response = await loop.run_in_executor(
-            None, lambda: bot.chat(session_id=session_id, user_input=chat_request.question)
+            None,
+            lambda: bot.chat(
+                session_id=session_id,
+                user_input=chat_request.question,
+                content_id=chat_request.content_id,
+            ),
         )
 
         return ChatResponse(
@@ -225,8 +255,16 @@ async def chat(chat_request: ChatRequest, request: Request):
 async def get_chat_history(session_id: str):
     """Get conversation history for a session"""
     try:
-        history = _get_chatbot().memory.get_session_history(session_id)
-        return history
+        messages = _get_chatbot().memory.get_recent_messages(session_id, limit=50)
+        return [
+            {
+                "role": msg.role,
+                "content": msg.content,
+                "timestamp": msg.timestamp.isoformat(),
+                "metadata": msg.metadata,
+            }
+            for msg in messages
+        ]
     except Exception as e:
         _internal_error(e, "Failed to retrieve chat history")
 
@@ -281,16 +319,50 @@ async def get_uploaded_content():
         _internal_error(e, "Failed to retrieve content list")
 
 
+def _delete_content_vectors(content_id: str) -> dict:
+    if _chatbot is not None:
+        return _chatbot.rag_pipeline.delete_content(content_id)
+
+    qdrant = QdrantDB(url=Config.QDRANT_URL)
+    vector_collections = qdrant.delete_content_vectors(content_id)
+    bm25 = BM25Index(persist_path=DEFAULT_BM25_PERSIST_PATH)
+    bm25_documents = bm25.remove_by_content_id(content_id)
+    return {
+        "content_id": content_id,
+        "vector_collections": vector_collections,
+        "bm25_documents": bm25_documents,
+    }
+
+
 @router.delete("/content/{content_id}")
 async def delete_content(content_id: str):
-    """Delete uploaded content from database"""
+    """Delete uploaded content, its vectors, and its stored file."""
     try:
-        if content_db:
-            deleted = content_db.delete_content(content_id)
-            if not deleted:
-                raise HTTPException(status_code=404, detail="Content not found")
-            return {"success": True, "message": "Content deleted successfully"}
-        raise HTTPException(status_code=404, detail="Content not found")
+        if not content_db:
+            raise HTTPException(status_code=503, detail="Database not available")
+
+        record = content_db.get_content_by_id(content_id)
+        if not record:
+            raise HTTPException(status_code=404, detail="Content not found")
+
+        details = _delete_content_vectors(content_id)
+
+        storage_path = record.get("storage_path")
+        if storage_path:
+            try:
+                supabase.storage.from_(Config.SUPABASE_BUCKET_NAME).remove([storage_path])
+            except Exception as e:
+                logger.warning(f"Failed to remove storage object {storage_path}: {e}")
+
+        deleted = content_db.delete_content(content_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Content not found")
+
+        return {
+            "success": True,
+            "message": "Content deleted successfully",
+            "details": details,
+        }
 
     except HTTPException:
         raise
@@ -414,6 +486,7 @@ def process_supabase_video_background(content_id: str, storage_path: str, video_
         temp_file.close()
 
         response = supabase.storage.from_(Config.SUPABASE_BUCKET_NAME).download(storage_path)
+        validate_upload_size(len(response), Config.MAX_UPLOAD_BYTES)
         with open(temp_path, 'wb') as f:
             f.write(response)
 
@@ -449,6 +522,7 @@ def process_supabase_document_background(content_id: str, storage_path: str, doc
         temp_path = os.path.join(tmp_dir, f"{uuid.uuid4()}{Path(storage_path).suffix}")
 
         response = supabase.storage.from_(Config.SUPABASE_BUCKET_NAME).download(storage_path)
+        validate_upload_size(len(response), Config.MAX_UPLOAD_BYTES)
         with open(temp_path, 'wb') as f:
             f.write(response)
 
@@ -473,11 +547,14 @@ def process_supabase_document_background(content_id: str, storage_path: str, doc
 
 def process_youtube_video_background(content_id: str, youtube_url: str, rag_pipeline=None):
     """Process YouTube video in background"""
+    temp_dir = None
+    video_id = None
     try:
         logger.info(f"Starting background processing for YouTube video: {youtube_url}")
         _update_content_db_status(content_id, "downloading")
 
-        import re
+        import subprocess
+
         video_id_match = re.search(r'(?:v=|\/)([0-9A-Za-z_-]{11}).*', youtube_url)
         if not video_id_match:
             raise ValueError("Invalid YouTube URL")
@@ -488,18 +565,22 @@ def process_youtube_video_background(content_id: str, youtube_url: str, rag_pipe
         temp_dir = tempfile.mkdtemp()
         video_path = os.path.join(temp_dir, f"{video_name}.mp4")
 
-        import subprocess
-        cmd = [
-            "yt-dlp",
-            "-f", "best[height<=720]",
-            "-o", video_path,
-            youtube_url
-        ]
-
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        cmd = build_ytdlp_command(
+            youtube_url,
+            video_path,
+            max_bytes=Config.MAX_UPLOAD_BYTES,
+            max_duration_seconds=Config.MAX_VIDEO_DURATION_SECONDS,
+        )
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=Config.PROCESSING_TIMEOUT_SECONDS,
+        )
         if result.returncode != 0:
             raise Exception(f"Failed to download video: {result.stderr}")
 
+        validate_upload_size(os.path.getsize(video_path), Config.MAX_UPLOAD_BYTES)
         _update_content_db_status(content_id, "processing")
 
         result = process_video_upload(video_path, video_name, content_id, rag_pipeline=rag_pipeline)
@@ -509,10 +590,11 @@ def process_youtube_video_background(content_id: str, youtube_url: str, rag_pipe
         else:
             _update_content_db_status(content_id, "failed", error=result.get("error", "Unknown error"))
 
-        shutil.rmtree(temp_dir)
-
         logger.info(f"Completed background processing for YouTube video: {video_id}")
 
     except Exception as e:
         logger.error(f"Error in background YouTube video processing: {str(e)}")
         _update_content_db_status(content_id, "failed", error=str(e))
+    finally:
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
