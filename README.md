@@ -31,8 +31,8 @@ A sophisticated Retrieval-Augmented Generation (RAG) system that enables intelli
 ### Backend
 - **Framework**: FastAPI
 - **Vector DB**: Qdrant
-- **LLM**: Google Generative AI (Gemini)
-- **Processing**: OpenCV, Torch, Transformers
+- **LLM**: DeepSeek (OpenAI-compatible API)
+- **Processing**: FFmpeg, Torch, Transformers
 - **Storage**: Supabase
 
 ### Frontend
@@ -49,10 +49,10 @@ A sophisticated Retrieval-Augmented Generation (RAG) system that enables intelli
 
 ## 📋 Prerequisites
 
-- Python 3.8+
+- Python 3.12+
 - Docker & Docker Compose (for containerized deployment)
 - Qdrant instance running
-- Google API key (for Gemini)
+- DeepSeek API key
 - Supabase account (for file storage)
 
 ## 🚀 Installation
@@ -97,21 +97,33 @@ Create a `.env` file in the `back_end` directory:
 # Qdrant Configuration
 QDRANT_URL=http://localhost:6333
 
-# Google Generative AI
-GOOGLE_API_KEY=your_google_api_key
+# DeepSeek
+DEEPSEEK_API_KEY=your_deepseek_api_key
+DEEPSEEK_MODEL=deepseek-v4-flash
+DEEPSEEK_BASE_URL=https://api.deepseek.com
 
 # Supabase Configuration
 SUPABASE_URL=your_supabase_url
 SUPABASE_KEY=your_supabase_key
 SUPABASE_BUCKET_NAME=video-qa-bucket
+
+# PostgreSQL
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+POSTGRES_DB=wholm_db
+POSTGRES_USER=wholm_user
+POSTGRES_PASSWORD=your_password
+
+# Optional processing limits
+MAX_UPLOAD_BYTES=1073741824
+MAX_VIDEO_DURATION_SECONDS=7200
+PROCESSING_TIMEOUT_SECONDS=900
 ```
 
 ### 5. Start Qdrant (if not running via Docker)
 
 ```bash
-docker run -p 6333:6333 -p 6334:6334 \
-  -e QDRANT_API_KEY=your_api_key \
-  qdrant/qdrant:latest
+docker run -p 6333:6333 -p 6334:6334 qdrant/qdrant:latest
 ```
 
 ## ▶️ Running the Application
@@ -174,8 +186,7 @@ VideoQAAI/
 │   │   └── processing/         # Audio, frame, document processing
 │   ├── services/               # Business logic
 │   │   ├── chatbot/            # LLM and memory management
-│   │   ├── rag/                # RAG pipeline
-│   │   └── utils/              # Utilities
+│   │   └── rag/                # RAG pipeline
 │   ├── main.py                 # Application entry point
 │   ├── requirements.txt        # Python dependencies
 │   └── Dockerfile              # Container configuration
@@ -192,10 +203,17 @@ VideoQAAI/
 ### Core Endpoints
 - `GET /` - Health check
 - `POST /upload/get-url` - Get presigned URL for file upload
+- `POST /upload/process` - Process uploaded file
 - `POST /upload/youtube` - Process YouTube video
-- `POST /upload/document` - Process document upload
 - `POST /chat` - Send query and get response
-- `GET /sessions/{session_id}` - Get session chat history
+- `GET /chat/history/{session_id}` - Get session chat history
+- `GET /sessions` - List active sessions
+- `GET /content` - List uploaded content
+- `GET /content/{content_id}/status` - Get processing status
+- `POST /content/{content_id}/retry` - Retry failed processing
+- `DELETE /content/{content_id}` - Delete content and its vectors
+- `POST /admin/rebuild-bm25` - Rebuild BM25 index
+- `GET /admin/rag-stats` - RAG statistics
 
 ## ⚙️ Configuration
 
@@ -209,6 +227,9 @@ QDRANT_TEXT_EMBEDDING_DIM = 1024         # Text embedding dimension
 QDRANT_FRAME_EMBEDDING_DIM = 768         # Frame embedding dimension
 RAG_BM25_WEIGHT = 0.5       # BM25 retrieval weight
 RAG_DENSE_WEIGHT = 0.5      # Dense retrieval weight
+RAG_RERANKER_TOP_K = 3      # Results after reranking
+RAG_RETRIEVER_TOP_K = 10    # Candidates before reranking
+RAG_MIN_FRAME_SCORE = 0.15  # Minimum visual candidate score
 ```
 
 ## 🤝 Contributing
@@ -223,11 +244,19 @@ Contributions are welcome! Please:
 
 ## 📝 License
 
-This project is licensed under the MIT License - see LICENSE file for details.
+This project is licensed under the MIT License - see the LICENSE file for details.
 
-## 🐛 Known Issues
+## 🧪 Tests
 
-See [bugs 1 create signed upload.txt](bugs%201%20create%20signed%20upload.txt) for known issues and planned fixes.
+```bash
+cd back_end
+pip install -r requirements-dev.txt
+pytest
+```
+
+## 🔐 Demo Scope
+
+This build is intended for local/demo use. It does not include user authentication or per-user data isolation.
 
 ## 📧 Support
 

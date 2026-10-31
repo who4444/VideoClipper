@@ -1,0 +1,16 @@
+Resolved in the audit remediation branch:
+- Supabase signed upload URL response key handling
+- content_id / session history key mismatches
+- temporary file and frame-directory cleanup
+- conversation memory initialization and message ID collisions
+- rate limiter response codes and Retry-After headers
+- BM25 persistence across restarts
+- Qdrant collection statistics
+- content-scoped retrieval and complete deletion
+
+Still open (demo scope):
+- No user authentication or per-user isolation
+- Processing runs in-process instead of a durable worker queue
+- Frame captions are not implemented; visual citations are timestamp-only
+- Evaluation dataset has no ground-truth relevant doc IDs
+- API key from early git history must be rotated and purged
